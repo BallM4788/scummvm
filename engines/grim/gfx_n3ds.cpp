@@ -1622,7 +1622,7 @@ void GfxN3DS::createBitmap(BitmapData *bitmap) {
 		shader->addAttrLoader(0 /*position*/, GPU_FLOAT, 2);
 		shader->addAttrLoader(1 /*texcoord*/, GPU_FLOAT, 2);
 		BufInfo_Init(&shader->_bufInfo);
-		if (g_grim->getGameType() == GType_MONKEY4) {
+		if (g_grim->getGameType() == GType_MONKEY4 && bitmap->_texc) {
 			void *vbo = custom3DS_CreateBuffer(bitmap->_numCoords * 4 * sizeof(float), bitmap->_texc, 0x4);
 			shader->addBufInfo(vbo, 4 * sizeof(float), 2, 0x10);
 		} else {
@@ -1757,7 +1757,7 @@ void GfxN3DS::destroyBitmap(BitmapData *bitmap) {
 		bitmap->_texIds = nullptr;
 	}
 	N3DS_3D::ShaderObj *shader = (N3DS_3D::ShaderObj *)bitmap->_userData;
-	if (g_grim->getGameType() == GType_MONKEY4) {
+	if (g_grim->getGameType() == GType_MONKEY4 && bitmap->_texc) {
 		shader->freeAttachedBuffer(0);
 	}
 	delete shader;
