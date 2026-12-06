@@ -68,7 +68,7 @@ public:
 
 	static Bitmap::Ptr loadBackground(const char *fileName);
 	void drawBackground() const;
-	void drawBitmaps(ObjectState::Position stage, BitmapDraw whatToDraw = BITMAPDRAW_BOTH);
+	void drawBitmaps(ObjectState::Position stage);
 	void setupCamera();
 
 	void setupLights(const Math::Vector3d &pos, bool inOverworld);

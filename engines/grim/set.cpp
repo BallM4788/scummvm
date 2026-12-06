@@ -906,10 +906,10 @@ void Set::drawBackground() const {
 	}
 }
 
-void Set::drawBitmaps(ObjectState::Position stage, BitmapDraw whatToDraw) {
+void Set::drawBitmaps(ObjectState::Position stage) {
 	for (StateList::iterator i = _states.reverse_begin(); i != _states.end(); --i) {
 		if ((*i)->getPos() == stage && _currSetup == _setups + (*i)->getSetupID())
-			(*i)->draw(whatToDraw);
+			(*i)->draw();
 	}
 }
 

@@ -83,10 +83,10 @@ namespace Grim {
 #define DECOMPOSE_SHADER(shaderName) \
 	delete shaderName##Shader
 
-void GfxN3DS::drawStart(u8 flags, u32 x, u32 y, u32 w, u32 h, C3D_TexEnv *texenv0, C3D_TexEnv *texenv1) {
+void GfxN3DS::drawStart(C3D_RenderTarget* target, u8 flags, u32 x, u32 y, u32 w, u32 h, C3D_TexEnv *texenv0, C3D_TexEnv *texenv1) {
 	if (!_inFrame) {
 		C3D_FrameBegin(flags);
-		C3D_FrameDrawOn(_gameScreenTarget);
+		C3D_FrameDrawOn(target);
 		// Due to the way Citro3D works, we must set the viewport ourselves for every draw session.
 		C3D_SetViewport(x, y, w, h);
 		C3D_SetScissor(GPU_SCISSOR_NORMAL, x, y, x + w, y + h);
@@ -285,7 +285,7 @@ GfxN3DS::GfxN3DS() {
 	_grimContext = N3DS_3D::createOGLContext();
 
 	_gameScreenTex = custom3DS_GetGameScreen();
-	_gameScreenTarget = C3D_RenderTargetCreateFromTex(_gameScreenTex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+	_gameScreenTarget = C3D_RenderTargetCreateFromTex(_gameScreenTex, GPU_TEXFACE_2D, 0, -1);
 
 	// Create default texEnv corresponding to OpenGL's starting configuration.
 	C3D_TexEnvInit(&envGRIMDefault);
@@ -377,6 +377,8 @@ GfxN3DS::~GfxN3DS() {
 
 	delete[] _lights;
 
+	C3D_RenderTargetDelete(_zBufTarget);
+	C3D_TexDelete(&_zBufTex);
 	C3D_RenderTargetDelete(_gameScreenTarget);
 
 	custom3DS_FreeBuffer(_blankVBO);
@@ -390,7 +392,6 @@ GfxN3DS::~GfxN3DS() {
 
 	custom3DS_FreeBuffer(_primVBOChunk);
 
-	custom3DS_FreeBuffer(_zBuffer);
 
 
 	bool isEMI = g_grim->getGameType() == GType_MONKEY4;
@@ -431,10 +432,11 @@ GfxN3DS::~GfxN3DS() {
 }
 
 void GfxN3DS::setupZBuffer() {
-	// Create buffer to hold values from depth bitmaps.
-	// GX_RequestDma requires the source data to be in linear memory.
-	_zBuffer = custom3DS_CreateBuffer(nextHigher2(_gameWidth) * nextHigher2(_gameHeight) * 4, nullptr, 0x4);
-	clearSpecialDepthBuffer();
+	C3D_TexInitVRAM(&_zBufTex, _screenTexWidth, _screenTexHeight, GPU_RGBA8);
+	C3D_TexSetFilter(&_zBufTex, GPU_NEAREST, GPU_NEAREST);
+	C3D_TexSetWrap(&_zBufTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	_zBufTarget = C3D_RenderTargetCreateFromTex(&_zBufTex, GPU_TEXFACE_2D, 0, -1);
+	C3D_FrameBufDepth(&_gameScreenTarget->frameBuf, _zBufTex.data, GPU_RB_DEPTH24_STENCIL8);
 }
 
 void GfxN3DS::setupQuadEBO() {
@@ -590,15 +592,15 @@ void GfxN3DS::setupScreen(int screenW, int screenH) {
 
 	CursorMan.showMouse(false);
 
+	setupZBuffer();
+	setupShaders();
+
 	// Clear the render target.
 	// Color: 0x00000000 (OpenGL default)
 	// Stencil: 0.f (OpenGL default) converted to  8-bit unsigned int = 0x00
 	// Depth:   1.f (OpenGL default) converted to 24-bit unsigned int = 0xFFFFFF
 	// Stencil + Depth: 0x00 << 24 | 0xFFFFFF = 0x00FFFFFF
 	C3D_RenderTargetClear(_gameScreenTarget, C3D_CLEAR_ALL, 0, 0x00FFFFFF);
-
-	setupZBuffer();
-	setupShaders();
 
 	// Due to the way Citro3D works, we must set the viewport ourselves for every draw.
 
@@ -721,7 +723,7 @@ void GfxN3DS::clearScreen() {
 	// Set a depth clear value of 1.f, or 0xFFFFFF.
 	_manualClearShader->setUniform("depthClear", GPU_VERTEX_SHADER, 1.0f);
 	// Draw to the game screen, clearing the depth and color buffers.
-	drawStart(0, 0, 0, 640, 480, &envGRIMDefault);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envGRIMDefault);
 		N3DS_3D::changeShader(_manualClearShader);
 		N3DS_3D::getActiveContext()->applyContextState();
 		C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, (void *)_quadEBO);
@@ -761,7 +763,7 @@ void GfxN3DS::clearDepthBuffer() {
 	// Set a depth clear value of 1.f, or 0xFFFFFF.
 	_manualClearShader->setUniform("depthClear", GPU_VERTEX_SHADER, 1.f);
 	// Draw to the game screen, clearing the depth buffer.
-	drawStart(0, 0, 0, 640, 480, &envGRIMDefault);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envGRIMDefault);
 		N3DS_3D::changeShader(_manualClearShader);
 		N3DS_3D::getActiveContext()->applyContextState();
 		C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, (void *)_quadEBO);
@@ -790,6 +792,7 @@ void GfxN3DS::flipBuffer(bool opportunistic) {
 	g_system->updateScreen();
 	// Reassert engine context settings.
 	N3DS_3D::setContext(_grimContext);
+	C3D_RenderTargetClear(_zBufTarget, C3D_CLEAR_COLOR, 0x00FFFFFF, 0);
 }
 
 void GfxN3DS::startActorDraw(const Actor *actor) {
@@ -996,7 +999,7 @@ void GfxN3DS::drawShadowPlanes() {
 	// Unbind any bound textures.
 	glTo3DS_BindTexture(0, nullptr);
 	// Draw to the game screen, clearing the depth buffer.
-	drawStart(0, 0, 0, 640, 480, &envGRIMDefault);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envGRIMDefault);
 		// TODO: Figure out why adding this line fixes shadow rendering.
 		_manualClearShader->setUniform("depthClear", GPU_VERTEX_SHADER, 0.0f);
 		N3DS_3D::changeShader(_manualClearShader);
@@ -1057,7 +1060,7 @@ void GfxN3DS::drawShadowPlanes() {
 	_shadowPlaneShader->setUniform("projFix", GPU_VERTEX_SHADER, _3DSProjFix);
 	_shadowPlaneShader->setUniform("viewMatrix", GPU_VERTEX_SHADER, _viewMatrix);
 
-	drawStart(0, 0, 0, 640, 480, &envShadowPlane);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envShadowPlane);
 		N3DS_3D::changeShader(_shadowPlaneShader);
 		N3DS_3D::getActiveContext()->applyContextState();
 		C3D_DrawElements(GPU_TRIANGLES, 3 * sud->_numTriangles, C3D_UNSIGNED_SHORT, (void *)sud->_indicesVBO);
@@ -1174,7 +1177,7 @@ void GfxN3DS::drawMesh(const Mesh *mesh) {
 		actorShader->setUniform("texScale", GPU_VERTEX_SHADER, Math::Vector2d(_selectedTexture->_width, _selectedTexture->_height));
 
 		// Start a new frame if we aren't already in one.
-		drawStart(0, 0, 0, 640, 480);
+		drawStart(_gameScreenTarget, 0, 0, 0, 640, 480);
 			C3D_SetTexEnv(0, textured ? &envActorTex : &envActorNoTex);
 			N3DS_3D::getActiveContext()->applyContextState();
 			C3D_DrawArrays(GPU_TRIANGLES, *(int *)face->_userData, faces);
@@ -1253,7 +1256,7 @@ void GfxN3DS::drawSprite(const Sprite *sprite) {
 
 	N3DS_3D::changeShader(_spriteShader);
 
-	drawStart(0, 0, 0, 640, 480, &envActorTex);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envActorTex);
 		C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, (void *)_quadEBO);
 	drawEnd(0);
 	glTo3DS_Enable(ENUM3DS_CAP_DEPTH_TEST);
@@ -1493,153 +1496,145 @@ void GfxN3DS::destroyTexture(Texture *texture) {
 }
 
 void GfxN3DS::createBitmap(BitmapData *bitmap) {
+	C3D_Tex *textures = new C3D_Tex[bitmap->_numImages];
+	bitmap->_texIds = textures;
+
+	// C3D texture measurements MUST be powers of two.
+	int actualWidth = nextHigher2(bitmap->_width);
+	int actualHeight = nextHigher2(bitmap->_height);
+
+	GPU_TEXCOLOR format = GPU_RGBA8;
+	int bytes = 4;
+	int texDataSize = bytes * actualWidth * actualHeight;
+
+	// Allocate linear memory for texture data via texture initialization.
+	for (int pic = 0; pic < bitmap->_numImages; pic++) {
+		C3D_Tex *c3dTex = &textures[pic];
+		C3D_TexInit(c3dTex, (u16)actualWidth, (u16)actualHeight, format);
+		assert(c3dTex);
+		assert(c3dTex->data);
+		C3D_TexSetFilter(c3dTex, GPU_NEAREST, GPU_NEAREST);
+		C3D_TexSetWrap(c3dTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	}
+
+	// Work area to temporarily store converted depth values.
+	byte *convData = (byte *)_linearScratchPad;
+
 	if (bitmap->_format != 1) {
-		// Work area to temporarily store converted depth values.
-		uint32 *zbmConverted = (uint32 *)calloc(bitmap->_width * bitmap->_height, 4);
 		for (int pic = 0; pic < bitmap->_numImages; pic++) {
 			uint16 *zbufPtr = reinterpret_cast<uint16 *>(const_cast<void *>(bitmap->getImageData(pic).getPixels()));
+			uint32 *convDataPtr = (uint32 *)convData;
 
 			// On 3DS, the stencil buffer can only be used in an s8z24 combined buffer.
 			// Change pixels to uint32, map depth values to the 24-bit range.
 
-			for (int i = 0; i < (bitmap->_width * bitmap->_height); i++) {
-				uint32 val = ((uint32)(zbufPtr[i]) << 8) | ((zbufPtr[i]) >> 8);
-				// fix the value if it is incorrectly set to the bitmap transparency color
-				// 0xf81f in the 16-bit range converts to 0xf81ff8 in the 24-bit range.
-				if (val == 0xf81ff8) {
-					val = 0;
+			// When placing converted pixels, take into account the difference between the
+			//	bitmap's width and the texture's width (texture measurements must be powers
+			//	of two).
+			for (int i = 0; i < bitmap->_height; i++, convDataPtr += (actualWidth - bitmap->_width)) {
+				for (int j = 0; j < bitmap->_width; j++, convDataPtr++, zbufPtr++) {
+					uint32 val = ((uint32)(*zbufPtr) << 8) | ((*zbufPtr) >> 8);
+					// fix the value if it is incorrectly set to the bitmap transparency color
+					// 0xf81f in the 16-bit range converts to 0xf81ff8 in the 24-bit range.
+					if (val == 0xf81ff8) {
+						val = 0;
+					}
+					*convDataPtr = 0xffffff - ((uint64)val) * 0x1000000 / 100 / (0x1000000 - val);
 				}
-				zbmConverted[i] = 0xffffff - ((uint64)val) * 0x1000000 / 100 / (0x1000000 - val);
 			}
 
-			// Re-init bitmap->getImageData(pic) with 32-bit pixels.
-			Graphics::PixelFormat pixelFormat(4, 8, 8, 8, 8, 24, 16, 8, 0);
-			const_cast<Graphics::Surface &>(bitmap->getImageData(pic)).create(bitmap->_width, bitmap->_height, pixelFormat);
-			// Copy pixels from zbmConverted to bitmap->getImageData(pic)'s pixels.
-			uint32 *newZbufPtr = (uint32 *)const_cast<void *>(bitmap->getImageData(pic).getPixels());
-			memcpy(newZbufPtr, zbmConverted, bitmap->_width * bitmap->_height * 4);
+			// Copy pixels from convDataPtr to c3dTex's pixels.
+			C3D_Tex *c3dTex = &textures[pic];
+			custom3DS_DataToBlockTex((u32 *)convData,     0, 0, actualWidth, actualHeight,
+			                         (u32 *)c3dTex->data, 0, 0, actualWidth, actualHeight,
+			                         bitmap->_width, bitmap->_height, format, false);
+			GSPGPU_FlushDataCache(c3dTex->data, texDataSize);
 		}
-		// Free work area.
-		free(zbmConverted);
 	}
 
 	bitmap->_hasTransparency = false;
 	if (bitmap->_format == 1) {
 		bitmap->_numTex = 1;
-		C3D_Tex *textures = new C3D_Tex[bitmap->_numTex * bitmap->_numImages];
-		bitmap->_texIds = textures;
-
-		// C3D texture measurements MUST be powers of two.
-		int actualWidth = nextHigher2(bitmap->_width);
-		int actualHeight = nextHigher2(bitmap->_height);
-
-		GPU_TEXCOLOR format = GPU_RGBA8;
-		int bytes = 4;
-
-		// Allocate linear memory for texture data via texture initialization.
-		for (int pic = 0; pic < bitmap->_numImages; pic++) {
-			C3D_Tex *c3dTex = &textures[bitmap->_numTex * pic];
-			C3D_TexInit(c3dTex, (u16)actualWidth, (u16)actualHeight, format);
-			assert(c3dTex);
-			assert(c3dTex->data);
-			C3D_TexSetFilter(c3dTex, GPU_NEAREST, GPU_NEAREST);
-			C3D_TexSetWrap(c3dTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-		}
-
-		// C3D_SyncDisplayTransfer requires the source data to be in linear memory.
-		byte *bmpData = (byte *)_linearScratchPad;
-		memset(bmpData, 0, bytes * actualWidth * actualHeight);
 
 		const Graphics::PixelFormat format_16bpp(2, 5, 6, 5, 0, 11, 5, 0, 0);
 		const Graphics::PixelFormat format_32bpp = Graphics::PixelFormat::createFormatRGBA32();
 
 		for (int pic = 0; pic < bitmap->_numImages; pic++) {
-			byte *bmpDataPtr = bmpData;
+			byte *convDataPtr = convData;
 
 			const Graphics::Surface &imageData = bitmap->getImageData(pic);
-			if (bitmap->_format == 1 && imageData.format == format_16bpp) {
+			if (imageData.format == format_16bpp) {
 				// Convert data to 32-bit RGBA format
 				const uint16 *bitmapData16 = reinterpret_cast<const uint16 *>(imageData.getPixels());
-				for (int i = 0; i < bitmap->_height; i++, bmpDataPtr += ((actualWidth - bitmap->_width) * bytes)) {
-					for (int j = 0; j < bitmap->_width; j++, bmpDataPtr += bytes, bitmapData16++) {
+				// When placing converted pixels, take into account the difference between the
+				//	bitmap's width and the texture's width (texture measurements must be powers
+				//	of two).
+				for (int i = 0; i < bitmap->_height; i++, convDataPtr += ((actualWidth - bitmap->_width) * bytes)) {
+					for (int j = 0; j < bitmap->_width; j++, convDataPtr += bytes, bitmapData16++) {
 						// Convert pixel components, put them in ABGR order.
 						uint16 pixel = *bitmapData16;
 						int r = pixel >> 11;
-						bmpDataPtr[3] = (r << 3) | (r >> 2);
+						convDataPtr[3] = (r << 3) | (r >> 2);
 						int g = (pixel >> 5) & 0x3f;
-						bmpDataPtr[2] = (g << 2) | (g >> 4);
+						convDataPtr[2] = (g << 2) | (g >> 4);
 						int b = pixel & 0x1f;
-						bmpDataPtr[1] = (b << 3) | (b >> 2);
+						convDataPtr[1] = (b << 3) | (b >> 2);
 						if (pixel == 0xf81f) { // transparent
-							bmpDataPtr[0] = 0;
+							convDataPtr[0] = 0;
 							bitmap->_hasTransparency = true;
 						} else {
-							bmpDataPtr[0] = 255;
+							convDataPtr[0] = 255;
 						}
 					}
 				}
 			} else {
-				if (bitmap->_format == 1 && imageData.format != format_32bpp)
+				if (imageData.format != format_32bpp)
 					bitmap->convertToColorFormat(pic, format_32bpp);
 				const uint32 *bitmapData32 = reinterpret_cast<const uint32 *>(imageData.getPixels());
-				for (int i = 0; i < bitmap->_height; i++, bmpDataPtr += ((actualWidth - bitmap->_width) * bytes)) {
-					for (int j = 0; j < bitmap->_width; j++, bmpDataPtr += bytes, bitmapData32++) {
+				// When placing converted pixels, take into account the difference between the
+				//	bitmap's width and the texture's width (texture measurements must be powers
+				//	of two).
+				for (int i = 0; i < bitmap->_height; i++, convDataPtr += ((actualWidth - bitmap->_width) * bytes)) {
+					for (int j = 0; j < bitmap->_width; j++, convDataPtr += bytes, bitmapData32++) {
 						// Put pixel components in ABGR order.
 						uint32 pixel = *bitmapData32;
-						uint32 *cvtPixPtr8to32 = ((uint32 *)bmpDataPtr);
-						*cvtPixPtr8to32 = SWAP_BYTES_32(pixel);
+						*((uint32 *)convDataPtr) = SWAP_BYTES_32(pixel);
 					}
 				}
 			}
 
 			C3D_Tex *c3dTex = &textures[bitmap->_numTex * pic];
-			// C3D_SyncDisplayTransfer causes a thread hang if either dimension is less than 64 pixels.
-			if ((actualWidth < 64) || (actualHeight < 64)) {
-				// "false" instructs NOT to reorder pixel components (we already did).
-				custom3DS_DataToBlockTex((u32 *)bmpData,      0, 0, actualWidth, actualHeight,
-				                         (u32 *)c3dTex->data, 0, 0, actualWidth, actualHeight,
-				                         bitmap->_width, bitmap->_height, format, false);
-			} else {
-				GSPGPU_FlushDataCache(bmpData, bytes * actualWidth * actualHeight);
-				// GX_TRANSFER_FMT_RGBA8 is already 0.
-				// Transfer data to the texture in a tiled order.
-				// Flip the texture vertically so that the upper-left corner of the image is at the
-				//	beginning of the tiled data.
-				C3D_SyncDisplayTransfer((u32 *)bmpData, GX_BUFFER_DIM(actualWidth, actualHeight),
-				                        (u32 *)c3dTex->data, GX_BUFFER_DIM(actualWidth, actualHeight),
-				                        GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_FLIP_VERT(1));
-				GSPGPU_InvalidateDataCache(c3dTex->data, c3dTex->size);
-			}
+			custom3DS_DataToBlockTex((u32 *)convData,     0, 0, actualWidth, actualHeight,
+			                         (u32 *)c3dTex->data, 0, 0, actualWidth, actualHeight,
+			                         bitmap->_width, bitmap->_height, format, false);
+			GSPGPU_FlushDataCache(c3dTex->data, texDataSize);
 		}
-
-		bmpData = nullptr;
-		bitmap->freeData();
-
-		// Clone _backgroundShader and assign instance-specific attribute and buffer info.
-		N3DS_3D::ShaderObj *shader = new N3DS_3D::ShaderObj(_backgroundShader);
-		bitmap->_userData = shader;
-
-		shader->addAttrLoader(0 /*position*/, GPU_FLOAT, 2);
-		shader->addAttrLoader(1 /*texcoord*/, GPU_FLOAT, 2);
-		BufInfo_Init(&shader->_bufInfo);
-		if (g_grim->getGameType() == GType_MONKEY4 && bitmap->_texc) {
-			void *vbo = custom3DS_CreateBuffer(bitmap->_numCoords * 4 * sizeof(float), bitmap->_texc, 0x4);
-			shader->addBufInfo(vbo, 4 * sizeof(float), 2, 0x10);
-		} else {
-			shader->addBufInfo(_smushVBO, 4 * sizeof(float), 2, 0x10);
-		}
-	} else {
-		bitmap->_numTex = 0;
-		bitmap->_texIds = nullptr;
-		bitmap->_userData = nullptr;
 	}
+
+	bitmap->freeData();
+
+	// Clone _backgroundShader and assign instance-specific attribute and buffer info.
+	N3DS_3D::ShaderObj *shader = new N3DS_3D::ShaderObj(_backgroundShader);
+	bitmap->_userData = shader;
+
+	shader->addAttrLoader(0 /*position*/, GPU_FLOAT, 2);
+	shader->addAttrLoader(1 /*texcoord*/, GPU_FLOAT, 2);
+	BufInfo_Init(&shader->_bufInfo);
+	if (g_grim->getGameType() == GType_MONKEY4 && bitmap->_texc) {
+		void *vbo = custom3DS_CreateBuffer(bitmap->_numCoords * 4 * sizeof(float), bitmap->_texc, 0x4);
+		shader->addBufInfo(vbo, 4 * sizeof(float), 2, 0x10);
+	} else {
+		shader->addBufInfo(_smushVBO, 4 * sizeof(float), 2, 0x10);
+	}
+
 }
 
 void GfxN3DS::drawBitmap(const Bitmap *bitmap, int dx, int dy, uint32 layer) {
+	C3D_Tex *textures = (C3D_Tex *)bitmap->getTexIds();
+
 	if (g_grim->getGameType() == GType_MONKEY4 && bitmap->_data && bitmap->_data->_texc) {
 		BitmapData *data = bitmap->_data;
 		N3DS_3D::ShaderObj *shader = (N3DS_3D::ShaderObj *)data->_userData;
-		C3D_Tex *textures = (C3D_Tex *)bitmap->getTexIds();
 
 		glTo3DS_Disable(ENUM3DS_CAP_DEPTH_TEST);
 
@@ -1649,7 +1644,7 @@ void GfxN3DS::drawBitmap(const Bitmap *bitmap, int dx, int dy, uint32 layer) {
 		N3DS_3D::changeShader(shader);
 		assert(layer < data->_numLayers);
 		uint32 offset = data->_layers[layer]._offset;
-		drawStart(0, 0, 0, 640, 480, &envBG_Smush);
+		drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envBG_Smush);
 			for (uint32 i = offset; i < offset + data->_layers[layer]._numImages; ++i) {
 				glTo3DS_BindTexture(0, textures + data->_verts[i]._texid);
 
@@ -1668,7 +1663,6 @@ void GfxN3DS::drawBitmap(const Bitmap *bitmap, int dx, int dy, uint32 layer) {
 	}
 
 	if (format == 1) {
-		C3D_Tex *textures = (C3D_Tex *)bitmap->getTexIds();
 		if (bitmap->getFormat() == 1 && bitmap->getHasTransparency()) {
 			glTo3DS_Enable(ENUM3DS_CAP_BLEND);
 			glTo3DS_BlendFunc(GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
@@ -1688,7 +1682,7 @@ void GfxN3DS::drawBitmap(const Bitmap *bitmap, int dx, int dy, uint32 layer) {
 		shader->setUniform("offset", GPU_VERTEX_SHADER, Math::Vector2d(float(dx) / float(_gameWidth), float(dy) / float(_gameHeight)));
 		shader->setUniform("scale", GPU_VERTEX_SHADER, Math::Vector2d(width / float(_gameWidth), height / float(_gameHeight)));
 		shader->setUniform("texcrop", GPU_VERTEX_SHADER, Math::Vector2d(width / float(nextHigher2((int)width)), height / float(nextHigher2((int)height))));
-		drawStart(0, 0, 0, 640, 480, &envBG_Smush);
+		drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envBG_Smush);
 			N3DS_3D::getActiveContext()->applyContextState();
 			C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, (void *)_quadEBO);
 		drawEnd(0);
@@ -1699,8 +1693,7 @@ void GfxN3DS::drawBitmap(const Bitmap *bitmap, int dx, int dy, uint32 layer) {
 	} else {
 		// Only draw the manual zbuffer when enabled
 		if (bitmap->getActiveImage() - 1 < bitmap->getNumImages()) {
-			drawDepthBitmap(bitmap->getId(), dx, dy, bitmap->getWidth(), bitmap->getHeight(),
-			                (char *)const_cast<void *>(bitmap->getData(bitmap->getActiveImage() - 1).getPixels()));
+			drawDepthBitmap(bitmap, dx, dy);
 		} else {
 			warning("zbuffer image has index out of bounds! %d/%d", bitmap->getActiveImage(), bitmap->getNumImages());
 		}
@@ -1708,63 +1701,45 @@ void GfxN3DS::drawBitmap(const Bitmap *bitmap, int dx, int dy, uint32 layer) {
 	}
 }
 
-void GfxN3DS::drawDepthBitmap(int bitmapId, int x, int y, int w, int h, char *data) {
-	static int prevId = -1;
-	static int prevX = -1, prevY = -1;
-	static int prevW = -1, prevH = -1;
-	static char *prevData = nullptr;
+void GfxN3DS::drawDepthBitmap(const Bitmap *bitmap, int x, int y) {
+	C3D_Tex *textures = (C3D_Tex *)bitmap->getTexIds();
+	int cur_tex_idx = bitmap->getActiveImage() - 1;
 
-	// Sometimes the data pointer is reused by the allocator between bitmaps
-	// Use the bitmap ID to ensure we don't prevent an expected update
-	if (bitmapId == prevId && prevX == x && prevY == y && prevW == w && prevH == h && data == prevData) {
-		return;
-	}
+	N3DS_3D::ShaderObj *shader = (N3DS_3D::ShaderObj *)bitmap->_data->_userData;
+	N3DS_3D::changeShader(shader);
+	glTo3DS_Disable(ENUM3DS_CAP_BLEND);
+	glTo3DS_Disable(ENUM3DS_CAP_DEPTH_TEST);
+	glTo3DS_DepthMask(false);
 
-	prevId = bitmapId;
-	prevX = x;
-	prevY = y;
-	prevW = w;
-	prevH = h;
-	prevData = data;
+	glTo3DS_BindTexture(0, textures + cur_tex_idx);
+	float width = bitmap->getWidth();
+	float height = bitmap->getHeight();
+	shader->setUniform("offset", GPU_VERTEX_SHADER, Math::Vector2d(float(x) / float(_gameWidth), float(y) / float(_gameHeight)));
+	shader->setUniform("scale", GPU_VERTEX_SHADER, Math::Vector2d(width / float(_gameWidth), height / float(_gameHeight)));
+	shader->setUniform("texcrop", GPU_VERTEX_SHADER, Math::Vector2d(width / float(nextHigher2((int)width)), height / float(nextHigher2((int)height))));
+	drawStart(_zBufTarget, 0, 0, 0, 640, 480, &envBG_Smush);
+		N3DS_3D::getActiveContext()->applyContextState();
+		C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, (void *)_quadEBO);
+	drawEnd(0);
 
-	// Tile the depth data into _zBuffer at the appropriate location, taking into account the dimensions of the buffer (1024 by 512).
-	// NOTE: the "false" here is an indicator to NOT reverse the byte order in each pixel.
-	custom3DS_DataToBlockTex((u32 *)data,     0, 0, w, h,
-	                         (u32 *)_zBuffer, x, y, nextHigher2(_gameWidth), nextHigher2(_gameHeight),
-	                         w, h, GPU_RGBA8, false);
-}
+	glTo3DS_DepthMask(true);
+	glTo3DS_Enable(ENUM3DS_CAP_DEPTH_TEST);
 
-void GfxN3DS::sendBitmapDepthVals() {
-	// Ensure all _zBuffer changes have been committed to main memory. Without this, the DMA request
-	//	can occur before _zBuffer has been completely written to.
-	GSPGPU_FlushDataCache(_zBuffer, nextHigher2(_gameWidth) * nextHigher2(_gameHeight) * 4);
-	// DMA into _gameScreenTarget's depth buffer, replacing its data with _zBuffer's data.
-	GX_RequestDma((u32 *)_zBuffer, (u32 *)_gameScreenTarget->frameBuf.depthBuf, nextHigher2(_gameWidth) * nextHigher2(_gameHeight) * 4);
-	gspWaitForDMA();
-}
-
-void GfxN3DS::clearSpecialDepthBuffer() {
-	Common::fill((u32 *)_zBuffer, (u32 *)_zBuffer + (nextHigher2(_gameWidth) * nextHigher2(_gameHeight)), 0x00FFFFFF);
 }
 
 void GfxN3DS::destroyBitmap(BitmapData *bitmap) {
 	C3D_Tex *textures = (C3D_Tex *)bitmap->_texIds;
-	if (textures) {
-		for (int i = 0; i < bitmap->_numTex * bitmap->_numImages; i++) {
-			C3D_TexDelete(textures + i);
-		}
-		delete[] textures;
-		bitmap->_texIds = nullptr;
+	for (int i = 0; i < bitmap->_numImages; i++) {
+		C3D_TexDelete(textures + i);
 	}
+	delete[] textures;
+	bitmap->_texIds = nullptr;
+
 	N3DS_3D::ShaderObj *shader = (N3DS_3D::ShaderObj *)bitmap->_userData;
 	if (g_grim->getGameType() == GType_MONKEY4 && bitmap->_texc) {
 		shader->freeAttachedBuffer(0);
 	}
 	delete shader;
-
-	if (bitmap->_format != 1) {
-		bitmap->freeData();
-	}
 }
 
 void GfxN3DS::createFont(Font *f) {
@@ -1969,7 +1944,7 @@ void GfxN3DS::drawTextObject(const TextObject *text) {
 	td->shader->setUniform("color", GPU_VERTEX_SHADER, colors);
 	glTo3DS_BindTexture(0, td->texture);
 
-	drawStart(0, 0, 0, 640, 480, &envText);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envText);
 	// Draw the text.
 		N3DS_3D::getActiveContext()->applyContextState();
 		C3D_DrawElements(GPU_TRIANGLES, (int)td->characters * 6, C3D_UNSIGNED_SHORT, (void *)_quadEBO);
@@ -2070,7 +2045,7 @@ void GfxN3DS::dimRegion(int xin, int yReal, int w, int h, float level) {
 	glTo3DS_Enable(ENUM3DS_CAP_BLEND);
 	glTo3DS_BlendFunc(GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 
-	drawStart(0, 0, 0, 640, 480, &envGrimDim);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envGrimDim);
 		N3DS_3D::getActiveContext()->applyContextState();
 		C3D_DrawArrays(GPU_TRIANGLES, 0, 6);
 	drawEnd(0);
@@ -2112,7 +2087,7 @@ void GfxN3DS::irisAroundRegion(int x1, int y1, int x2, int y2) {
 	glTo3DS_Disable(ENUM3DS_CAP_DEPTH_TEST);
 	glTo3DS_DepthMask(false);
 
-	drawStart(0, 0, 0, 640, 480, &envIris);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envIris);
 		N3DS_3D::getActiveContext()->applyContextState();
 		C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 10);
 	drawEnd(0);
@@ -2139,7 +2114,7 @@ void GfxN3DS::drawEmergString(int x, int y, const char *text, const Color &fgCol
 	                                         float(8) / 128,
 	                                         float(16) / 128));
 
-	drawStart(0, 0, 0, 640, 480, &envEmerg);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envEmerg);
 		for (; *text; ++text, x+=10) {
 			int blockcol = *text & 0xf;
 			int blockrow = *text / 16;
@@ -2258,6 +2233,7 @@ void GfxN3DS::prepareMovieFrame(Graphics::Surface* frame) {
 void GfxN3DS::drawMovieFrame(int offsetX, int offsetY) {
 	N3DS_3D::changeShader(_smushShader);
 	glTo3DS_Disable(ENUM3DS_CAP_DEPTH_TEST);
+	glTo3DS_DepthMask(false);
 
 	// We specify the EBO in the draw command.
 	// Since we aren't changing the size of _smushTex, divide by 1024 and 512 instead of nextHigher2(_smushWidth) and nextHigher2(_smushHeight).
@@ -2266,13 +2242,14 @@ void GfxN3DS::drawMovieFrame(int offsetX, int offsetY) {
 	_smushShader->setUniform("offset", GPU_VERTEX_SHADER, Math::Vector2d(float(offsetX) / float(_gameWidth), float(offsetY) / float(_gameHeight)));
 	glTo3DS_BindTexture(0, &_smushTex);
 
-	drawStart(0, 0, 0, 640, 480, &envBG_Smush);
+	drawStart(_gameScreenTarget, 0, 0, 0, 640, 480, &envBG_Smush);
 		N3DS_3D::getActiveContext()->applyContextState();
 		C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, (void *)_quadEBO);
 	drawEnd(0);
 
 	// EBOs aren't bound, so they don't need to be unbound.
 	glTo3DS_Enable(ENUM3DS_CAP_DEPTH_TEST);
+	glTo3DS_DepthMask(true);
 }
 
 void GfxN3DS::releaseMovieFrame() {

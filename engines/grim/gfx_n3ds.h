@@ -123,18 +123,6 @@ public:
 	void drawBitmap(const Bitmap *bitmap, int x, int y, uint32 layer = 0) override;
 
 	/**
-	 * Send depth values from zbm bitmaps to the appropriate location, if needed.
-	 * In our case, we're DMAing _zBuffer into the depth buffer of the engine's
-	 * framebuffer, located in VRAM.
-	 */
-	void sendBitmapDepthVals() override;
-
-	/**
-	 * Clear _zBuffer.
-	 */
-	void clearSpecialDepthBuffer() override;
-
-	/**
 	 * Deletes any internal references and representations of a bitmap
 	 * after this is called, it is safe to dispose of or change the external
 	 * bitmapdata.
@@ -219,7 +207,7 @@ public:
 
 	void setBlendMode(bool additive) override;
 
-	void drawStart(u8 flags = 0, u32 x = 0, u32 y = 0, u32 w = 640, u32 h = 480, C3D_TexEnv *texenv0 = nullptr, C3D_TexEnv *texenv1 = nullptr);
+	void drawStart(C3D_RenderTarget* target, u8 flags = 0, u32 x = 0, u32 y = 0, u32 w = 640, u32 h = 480, C3D_TexEnv *texenv0 = nullptr, C3D_TexEnv *texenv1 = nullptr);
 	void drawEnd(u8 flags = 0);
 
 protected:
@@ -263,7 +251,7 @@ private:
 	void setupQuadEBO();
 
 	void setupZBuffer();
-	void drawDepthBitmap(int bitmapId, int x, int y, int w, int h, char *data);
+	void drawDepthBitmap(const Bitmap *bitmap, int x, int y);
 
 	float _fov;
 	float _nclip;
@@ -282,7 +270,7 @@ private:
 
 //	GLuint _zBufTex;
 //	Math::Vector2d _zBufTexCrop;					// (WE DON'T NEED THIS)
-	void *_zBuffer;
+	C3D_Tex _zBufTex;
 
 	struct LightObj {
 		Math::Vector4d _position;
@@ -314,6 +302,7 @@ private:
 
 	C3D_Tex          *_gameScreenTex;
 	C3D_RenderTarget *_gameScreenTarget;
+	C3D_RenderTarget *_zBufTarget;
 	int _screenTexWidth;
 	int _screenTexHeight;
 

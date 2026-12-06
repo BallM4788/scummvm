@@ -56,7 +56,7 @@ public:
 	const Common::String &getBitmapFilename() const;
 
 	void setActiveImage(int val);
-	void draw(BitmapDraw whatToDraw = BITMAPDRAW_BOTH);
+	void draw();
 
 private:
 	bool _visibility;

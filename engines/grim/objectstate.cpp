@@ -60,16 +60,15 @@ void ObjectState::setActiveImage(int val) {
 	_visibility = val != 0;
 }
 
-void ObjectState::draw(BitmapDraw whatToDraw) {
+void ObjectState::draw() {
 	if (!_visibility)
 		return;
 
 	assert(_bitmap);
-	if ((bool)(whatToDraw & BITMAPDRAW_BM))
-		_bitmap->draw();
+	_bitmap->draw();
 	// The only OBJSTATE_UNDERLAY which has a zbuffer is the bonewagon in set bv. Original doesn't draw that zbuffer,
 	// so we don't either, otherwise this bug will appear: https://github.com/residualvm/residualvm/issues/143
-	if (_zbitmap && _pos != OBJSTATE_UNDERLAY && (bool)(whatToDraw & BITMAPDRAW_ZBM))
+	if (_zbitmap && _pos != OBJSTATE_UNDERLAY)
 		_zbitmap->draw();
 }
 
